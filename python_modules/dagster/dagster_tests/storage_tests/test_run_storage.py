@@ -4,12 +4,13 @@ from contextlib import contextmanager
 
 import dagster as dg
 import pytest
+import sqlalchemy as db
 from dagster import (
     DagsterInstance,
     _check as check,
 )
 from dagster._core.storage.legacy_storage import LegacyRunStorage
-from dagster._core.storage.runs import InMemoryRunStorage, SqliteRunStorage
+from dagster._core.storage.runs import InMemoryRunStorage, SqliteRunStorage, SqlRunStorage
 from dagster._core.storage.sqlite_storage import DagsterSqliteStorage
 from dagster._core.test_utils import BasicLoadingContext, environ
 from dagster_test.utils.data_factory import dagster_run
@@ -50,6 +51,24 @@ class TestSqliteRunStorage(TestRunStorage):
 
     def supports_backfill_tags_filtering_queries(self) -> bool:
         return True
+
+    def supports_concurrent_add_run_tags(self) -> bool:
+        return True
+
+    def prepare_concurrent_add_run_tags(self, storage) -> None:
+        # A SQLite database bootstrapped by SqliteRunStorage.from_local is created from
+        # RunStorageSqlMetadata and stamped at the head alembic revision, so schema.py indexes
+        # are the only ones present. Migration 047 adds idx_run_tags_run_id, unique on
+        # (key, value, run_id), to migrated databases; create it here so these tests exercise
+        # the same constraint as a production instance.
+        assert isinstance(storage, SqlRunStorage)
+        with storage.connect() as conn:
+            conn.execute(
+                db.text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_run_tags_run_id"
+                    ' ON run_tags ("key", "value", run_id)'
+                )
+            )
 
     def supports_backfill_job_name_filtering_queries(self) -> bool:
         return True

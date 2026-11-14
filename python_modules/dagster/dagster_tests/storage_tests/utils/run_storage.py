@@ -2,12 +2,14 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import dagster as dg
 import pytest
+import sqlalchemy as db
 from dagster._core.errors import DagsterRunAlreadyExists, DagsterSnapshotDoesNotExist
 from dagster._core.events import DagsterEvent, DagsterEventType, JobFailureData, RunFailureReason
 from dagster._core.execution.backfill import BulkActionsFilter, BulkActionStatus, PartitionBackfill
@@ -24,7 +26,9 @@ from dagster._core.storage.noop_compute_log_manager import NoOpComputeLogManager
 from dagster._core.storage.root import LocalArtifactStorage
 from dagster._core.storage.runs.base import RunStorage
 from dagster._core.storage.runs.migration import REQUIRED_DATA_MIGRATIONS
+from dagster._core.storage.runs.schema import RunTagsTable
 from dagster._core.storage.runs.sql_run_storage import SqlRunStorage
+from dagster._core.storage.sqlalchemy_compat import db_select
 from dagster._core.storage.tags import (
     BACKFILL_ID_TAG,
     PARENT_RUN_ID_TAG,
@@ -102,6 +106,15 @@ class TestRunStorage:
     # Override for storages that are not allowed to delete runs
     def can_delete_runs(self):
         return True
+
+    # Override for sql-backed storages that can mirror the unique run_tags index that migration
+    # 047 (idx_run_tags_run_id) adds to migrated instances, so the concurrent-writer tag tests
+    # below exercise the same constraint as production
+    def supports_concurrent_add_run_tags(self) -> bool:
+        return False
+
+    def prepare_concurrent_add_run_tags(self, storage: RunStorage) -> None:
+        pass
 
     # Override for storages that support filtering backfills by tag
     def supports_backfill_tags_filtering_queries(self) -> bool:
@@ -356,6 +369,73 @@ class TestRunStorage:
             "tag3": "val3",
             "tag4": "val4",
         }
+
+    def _stage_run_tags_row(
+        self, storage: RunStorage, run_id: str, new_tags: Mapping[str, str]
+    ) -> None:
+        """Write run_tags rows directly, leaving runs.run_body untouched.
+
+        This is what a losing concurrent writer sees mid-race: another process (e.g. the
+        auto-reexecution daemon recording dagster/will_retry, #34436) has already inserted
+        the row, but this process read the run before that write, so add_run_tags still
+        treats the key as new.
+        """
+        assert isinstance(storage, SqlRunStorage)
+        with storage.connect() as conn:
+            for key, value in new_tags.items():
+                conn.execute(RunTagsTable.insert().values(run_id=run_id, key=key, value=value))
+
+    def _get_run_tag_rows(self, storage: RunStorage, run_id: str, key: str) -> list[str]:
+        assert isinstance(storage, SqlRunStorage)
+        with storage.connect() as conn:
+            rows = conn.execute(
+                db_select([RunTagsTable.c.value])
+                .where(db.and_(RunTagsTable.c.run_id == run_id, RunTagsTable.c.key == key))
+                .order_by(RunTagsTable.c.id)
+            ).fetchall()
+        return [row[0] for row in rows]
+
+    def test_add_run_tags_concurrent_writer_same_value(self, storage: RunStorage):
+        if not self.supports_concurrent_add_run_tags():
+            pytest.skip("storage does not support the concurrent add_run_tags tests")
+        self.prepare_concurrent_add_run_tags(storage)
+
+        run_id = make_new_run_id()
+        storage.add_run(create_dagster_run(run_id=run_id, job_name="foo"))
+
+        # a concurrent writer already recorded the tag, but our read happened before its write
+        self._stage_run_tags_row(storage, run_id, {"dagster/will_retry": "true"})
+
+        # before the fix for #34436 this raised a UniqueViolation on idx_run_tags_run_id:
+        # add_run_tags still considered the key new and did a plain INSERT
+        storage.add_run_tags(run_id, {"dagster/will_retry": "true"})
+
+        assert self._get_run_tag_rows(storage, run_id, "dagster/will_retry") == ["true"]
+        run = _get_run_by_id(storage, run_id)
+        assert run is not None
+        assert run.tags["dagster/will_retry"] == "true"
+
+    def test_add_run_tags_concurrent_writer_different_value(self, storage: RunStorage):
+        if not self.supports_concurrent_add_run_tags():
+            pytest.skip("storage does not support the concurrent add_run_tags tests")
+        self.prepare_concurrent_add_run_tags(storage)
+
+        run_id = make_new_run_id()
+        storage.add_run(create_dagster_run(run_id=run_id, job_name="foo"))
+
+        # idx_run_tags_run_id is unique on (key, value, run_id), so before the fix the losing
+        # writer's INSERT of a *different* value did not even raise: it left both
+        # dagster/will_retry=true and dagster/will_retry=false rows for the same run
+        self._stage_run_tags_row(storage, run_id, {"dagster/will_retry": "true"})
+        storage.add_run_tags(run_id, {"dagster/will_retry": "false"})
+
+        assert self._get_run_tag_rows(storage, run_id, "dagster/will_retry") == ["false"]
+        run = _get_run_by_id(storage, run_id)
+        assert run is not None
+        assert run.tags["dagster/will_retry"] == "false"
+        assert storage.get_run_tags(tag_keys=["dagster/will_retry"]) == [
+            ("dagster/will_retry", {"false"})
+        ]
 
     def test_get_run_tags(self, storage: RunStorage):
         one = make_new_run_id()

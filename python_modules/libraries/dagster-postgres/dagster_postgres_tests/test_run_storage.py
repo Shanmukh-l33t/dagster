@@ -1,4 +1,5 @@
 import pytest
+import sqlalchemy as db
 from dagster._core.test_utils import ensure_dagster_tests_import, environ, instance_for_test
 from dagster_postgres.run_storage import PostgresRunStorage
 from dagster_shared.yaml_utils import safe_load_yaml
@@ -21,6 +22,21 @@ class TestPostgresRunStorage(TestRunStorage):
 
     def supports_backfills_count(self) -> bool:
         return True
+
+    def supports_concurrent_add_run_tags(self) -> bool:
+        return True
+
+    def prepare_concurrent_add_run_tags(self, storage) -> None:
+        # create_clean_storage migrates to the head alembic revision, which includes
+        # idx_run_tags_run_id (unique on (key, value, run_id), migration 047). The guard makes
+        # the concurrent-writer tag tests independent of how the schema was bootstrapped.
+        with storage.connect() as conn:
+            conn.execute(
+                db.text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_run_tags_run_id"
+                    ' ON run_tags ("key", "value", run_id)'
+                )
+            )
 
     @pytest.fixture(name="instance", scope="function")
     def instance(self, conn_string):

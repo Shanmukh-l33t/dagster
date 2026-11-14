@@ -534,24 +534,40 @@ class SqlRunStorage(RunStorage):
                 )
             )
 
-            current_tags_set = set(current_tags.keys())
-            new_tags_set = set(new_tags.keys())
-
-            existing_tags = current_tags_set & new_tags_set
-            added_tags = new_tags_set.difference(existing_tags)
-
-            for tag in existing_tags:
+            # Replace each key's rows rather than choosing between an UPDATE and an INSERT
+            # based on the read above. Two processes can compute their tag sets from the same
+            # stale read -- a run worker and the auto-reexecution daemon both record
+            # dagster/will_retry for one failed run (#34436) -- and idx_run_tags_run_id has
+            # been unique on (key, value, run_id) since migration 047, so the losing plain
+            # INSERT used to raise a UniqueViolation; writers that disagreed about the value
+            # each kept a row. Deleting first makes setting an already-written tag with the
+            # same value a no-op, leaves a single row holding the last value when the writers
+            # disagreed, and repairs duplicate (run_id, key) rows that the pre-047 version of
+            # this race could leave behind. The IntegrityError catch is the
+            # on_conflict_do_nothing equivalent for the remaining window, when another process
+            # inserts the identical row between our delete and insert; swallowing it is safe
+            # on both supported backends because a failed statement rolls back by itself
+            # (SQLite does statement-level rollback, and Postgres run-storage engines use
+            # AUTOCOMMIT isolation), as elsewhere in this class (see _add_snapshot).
+            #
+            # Note that run_body is still written from tags read before these writes, so if a
+            # concurrent writer adds a *different* key between the read and here, that key
+            # stays correct in run_tags but is missing from run_body until the next
+            # add_run_tags call for the run. Closing that window would mean re-reading the
+            # tags here, which reopens the value question for the key being written; observed
+            # races all wrote the same key, so this change leaves it alone.
+            for tag, value in new_tags.items():
                 conn.execute(
-                    RunTagsTable.update()
-                    .where(db.and_(RunTagsTable.c.run_id == run_id, RunTagsTable.c.key == tag))
-                    .values(value=new_tags[tag])
+                    RunTagsTable.delete().where(
+                        db.and_(RunTagsTable.c.run_id == run_id, RunTagsTable.c.key == tag)
+                    )
                 )
-
-            if added_tags:
-                conn.execute(
-                    RunTagsTable.insert(),
-                    [dict(run_id=run_id, key=tag, value=new_tags[tag]) for tag in added_tags],
-                )
+                try:
+                    conn.execute(RunTagsTable.insert().values(run_id=run_id, key=tag, value=value))
+                except db_exc.IntegrityError:
+                    # another process already stored this exact (run_id, key, value) row;
+                    # it is the row we wanted to write
+                    pass
 
     def get_run_group(self, run_id: str) -> tuple[str, Sequence[DagsterRun]]:
         check.str_param(run_id, "run_id")
