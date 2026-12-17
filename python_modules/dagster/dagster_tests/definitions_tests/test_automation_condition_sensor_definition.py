@@ -40,6 +40,15 @@ def test_constructor(selection: AssetSelection, user_code: bool) -> None:
             automation_sensor(dg.build_sensor_context())
 
 
+def test_owners() -> None:
+    owners = ["user@example.com", "team:data"]
+    sensor = dg.AutomationConditionSensorDefinition("foo", target="*", owners=owners)
+    assert sensor.owners == owners
+
+    copied = sensor.with_attributes(metadata={"foo": "bar"})
+    assert copied.owners == owners
+
+
 def test_default_condition() -> None:
     with pytest.raises(ParameterCheckError, match="non-user-code"):
         dg.AutomationConditionSensorDefinition(
